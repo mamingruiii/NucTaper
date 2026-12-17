@@ -57,6 +57,21 @@ done
 python scripts/aggregate.py runs/fold{1,2,3}/system_scr.json
 ~~~
 
+## Label budget experiments
+
+The paper used 100 epochs per stage. Pass the same `--budget` to train, fit and evaluate. The options are 5, 10, 25, 50 and 100. Without this option the original config is used. Each budget uses a prefix of the same seeded permutation. Use a separate run directory for each fold, budget and protocol.
+
+**Paper protocol** (`--protocol paper`, default). Below 100%, a student step normally uses two labeled tiles and two unlabeled tiles. At 100% the student uses two labeled tiles per step with BF16 autocast and skips the teacher and cache. The student takes about twice as many updates as at 50%. The training objective and the batch seen by BatchNorm also change. These results measure the response of the training recipe to different budgets.
+
+**Paired control** (`--protocol paired`). The 50% subset A and complement B are shuffled independently. Both budgets see the same batches, typically 2A + 2B, including the same shorter batch at the end. At 50% only A has dense targets. At 100% both halves have dense targets. The foreground core loss can be enabled on B in both arms. The launcher reuses the exact masks from the teacher trained on A, checking the fold, labeled IDs, encoder, epochs and dataset path. The alternative control omits this loss from both arms. No teacher is trained in the latter case.
+
+~~~bash
+python scripts/paired_budget.py --data data --dino weights/vit256_small_dino.pth --out runs/budgets --core on
+python scripts/paired_budget.py --data data --dino weights/vit256_small_dino.pth --out runs/budgets --core off
+~~~
+
+Add `--dry-run` to inspect the commands. Each invocation covers three rotations and both budgets. Results are saved in `core_on` or `core_off` with separate fold, budget and SCR settings. The paired runs are new controls. The archived paper results use the original protocol.
+
 ## Prediction and timing
 
 ~~~bash

@@ -14,7 +14,20 @@ def fold_ids(fold):
     return list(range(sum(SIZES[: fold - 1]), sum(SIZES[:fold])))
 
 
-def split(path):
+BUDGETS = (5, 10, 25, 50, 100)
+
+
+def labeled_subset(cfg, percent):
+    """Nested prefixes of one seeded permutation, as in the PanNuke study."""
+    if percent not in BUDGETS:
+        raise ValueError(f"Expected a budget in {BUDGETS}")
+    train = fold_ids(cfg["train_fold"])
+    order = np.random.default_rng(cfg["seed"]).permutation(train)
+    n = max(round(len(train) * percent / 100), 1)
+    return sorted(order[:n].tolist())
+
+
+def split(path, budget=None):
     cfg = json.loads(Path(path).read_text(encoding="utf8"))
     train = fold_ids(cfg["train_fold"])
     labels = cfg["labeled_ids"]
@@ -26,6 +39,11 @@ def split(path):
         or set(train) & set(test)
     ):
         raise ValueError("Invalid labeled subset or overlapping folds")
+    if budget is not None:
+        if sorted(labels) != labeled_subset(cfg, 5):
+            raise ValueError("Budget expansion requires the seeded 5% base configuration")
+        labels = labeled_subset(cfg, budget)
+        cfg["labeled_ids"] = labels
     return cfg, labels, sorted(set(train) - set(labels)), test
 
 

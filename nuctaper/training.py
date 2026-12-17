@@ -209,6 +209,8 @@ def pack_supervision(data, ids):
 @torch.inference_mode()
 def pseudo_cache(teacher, data, ids, out, batch):
     """Class-free matched views, using no targets from the unlabelled pool."""
+    if not ids:
+        raise ValueError("A foreground cache requires a nonempty pool")
     path = out / "pseudo_core.npy"
     if path.exists():
         cache = np.load(path, mmap_mode="r")
@@ -255,8 +257,40 @@ def pseudo_cache(teacher, data, ids, out, batch):
     return np.load(path, mmap_mode="r")
 
 
+def training_batches(ids, pool, rng, batch_size, paired=None):
+    """Yield input IDs, supervised prefix length and indices into the core cache."""
+    half = max(batch_size // 2, 1)
+    if paired is None:
+        order = rng.permutation(ids).tolist()
+        for start in range(0, len(order), half):
+            lab = order[start : start + half]
+            need = batch_size - len(lab)
+            extra = rng.choice(len(pool), need, replace=len(pool) < need) if pool else []
+            yield lab + [pool[i] for i in extra], len(lab), extra
+        return
+
+    anchors, complement = paired
+    if abs(len(anchors) - len(complement)) > 1 or set(anchors) & set(complement):
+        raise ValueError("Paired training needs disjoint, balanced halves")
+    full = set(ids) == set(anchors + complement)
+    if not full and set(ids) != set(anchors):
+        raise ValueError("Expected supervision for A or A+B")
+    if pool and pool != complement:
+        raise ValueError("Core cache order must match B")
+    a = rng.permutation(anchors).tolist()
+    b = rng.permutation(len(complement))
+    for start in range(0, max(len(a), len(b)), half):
+        lab = a[start : start + half]
+        extra = b[start : start + half]
+        batch = lab + [complement[i] for i in extra]
+        if not lab:
+            raise ValueError("Batch has no labeled anchor")
+        yield batch, len(batch) if full else len(lab), extra
+
+
 def train(
-    model, data, ids, out, name, seed, epochs, device, *, pseudo=None, batch_size=4
+    model, data, ids, out, name, seed, epochs, device, *,
+    pseudo=None, batch_size=4, paired=None, student=False
 ):
     finished, partial = out / f"{name}.pth", out / f"{name}_resume.pth"
     if finished.exists():
@@ -276,27 +310,15 @@ def train(
         sched.load_state_dict(saved["sched"])
         start = saved["epoch"] + 1
     unlab, pseudo_maps = pseudo if pseudo is not None else ([], None)
-    nlab = max(batch_size // 2, 1)
-    amp = torch.device(device).type == "cuda" and len(unlab) > 0
+    amp = torch.device(device).type == "cuda" and (student or len(unlab) > 0)
     for ep in range(start, epochs):
         t0 = time.perf_counter()
         model.train()
         rng = np.random.default_rng(np.random.SeedSequence([seed, ep]))
-        lab_order = rng.permutation(ids).tolist()
         batch_losses = []
-        for start_batch in range(0, len(lab_order), nlab):
-            lab = lab_order[start_batch : start_batch + nlab]
-            extra = (
-                rng.choice(
-                    len(unlab),
-                    batch_size - len(lab),
-                    replace=len(unlab) < batch_size - len(lab),
-                )
-                if len(unlab)
-                else []
-            )
-            x = rgb_tensor(data, lab + [unlab[i] for i in extra], device, rng)
-            n = len(lab)
+        for batch, n, extra in training_batches(ids, unlab, rng, batch_size, paired):
+            lab = batch[:n]
+            x = rgb_tensor(data, batch, device, rng)
             inst, typ, valid, hv = zip(*(targets[k] for k in lab))
             gt_fg = torch.as_tensor(np.stack(inst)[:, None] > 0, device=device).float()
             valid_t = torch.as_tensor(np.stack(valid)[:, None], device=device)
@@ -349,7 +371,9 @@ def train(
                 confident = torch.as_tensor(
                     np.asarray(pseudo_maps[extra])[:, None] > 0, device=device
                 )
-                loss = loss + min(ep / 5, 1) * masked(F.softplus(-fg[n:]), confident)
+                # B is the final slice even when all inputs have dense labels.
+                b_logits = fg[-len(extra):]
+                loss = loss + min(ep / 5, 1) * masked(F.softplus(-b_logits), confident)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()

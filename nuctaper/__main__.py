@@ -8,8 +8,43 @@ import numpy as np
 import torch
 import cv2
 from PIL import Image
-from .data import PanNuke, prepare, split
+from .data import BUDGETS, PanNuke, prepare, split, fold_ids, labeled_subset
 from .pipeline import Predictor, MODES, evaluate
+
+
+def training_plan(cfg, lab, unlab, budget, protocol, core):
+    if protocol == "paper":
+        if core != "auto":
+            raise ValueError("--core on/off is only available with --protocol paired")
+        return lab, unlab, None
+    if budget not in (50, 100):
+        raise ValueError("Paired training requires --budget 50 or 100")
+    a = labeled_subset(cfg, 50)
+    b = sorted(set(fold_ids(cfg["train_fold"])) - set(a))
+    return a, b if core != "off" else [], (a, b)
+
+
+def shared_cores(folder, record, anchors, pool):
+    """Read the exact B masks generated in the corresponding paired 50% run."""
+    src = json.loads((folder / "run.json").read_text(encoding="utf8"))
+    expected = dict(record["config"], labeled_ids=anchors)
+    if (
+        src.get("config") != expected
+        or src.get("protocol") != "paired"
+        or src.get("budget") != 50
+        or not src.get("core")
+        or any(src.get(k) != record[k] for k in ("epochs", "encoder_sha256", "root"))
+    ):
+        raise ValueError("Core source must be the matching paired 50% run")
+    path = folder / "pseudo_core.npy"
+    cache = np.load(path, mmap_mode="r", allow_pickle=False)
+    if cache.shape != (len(pool), 256, 256) or cache.dtype != np.uint8:
+        raise ValueError("Invalid paired core cache")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return cache, digest.hexdigest()
 
 
 def main():
@@ -25,6 +60,8 @@ def main():
         p = commands.add_parser(action)
         if action != "predict":
             p.add_argument("--config", type=Path, required=True)
+            p.add_argument("--budget", type=int, choices=BUDGETS,
+                           help="Expand the seeded 5%% config to a nested label budget")
             p.add_argument("--data", type=Path, required=True)
         if action != "train":
             p.add_argument("--geometry", type=Path, required=True)
@@ -45,6 +82,10 @@ def main():
             p.add_argument("--image", type=Path, required=True)
         if action == "train":
             p.add_argument("--dino", type=Path, required=True)
+            p.add_argument("--protocol", choices=["paper", "paired"], default="paper")
+            p.add_argument("--core", choices=["auto", "on", "off"], default="auto")
+            p.add_argument("--cores-from", type=Path,
+                           help="Reuse the paired 50%% run's foreground targets at 100%%")
         if action == "evaluate":
             p.add_argument("--batch", type=int, default=8)
         p.add_argument("--out", type=Path, required=True)
@@ -54,9 +95,16 @@ def main():
     if a.cmd == "prepare":
         return prepare(a.images, a.masks, a.fold, a.data)
     if a.cmd != "predict":
-        cfg, lab, unlab, test = split(a.config)
+        cfg, lab, unlab, test = split(a.config, a.budget)
         data = PanNuke(a.data)
         seed = cfg["seed"]
+        run = {}
+        if a.cmd in ("fit", "evaluate"):
+            metadata = a.geometry.parent / "run.json"
+            if metadata.exists():
+                run = json.loads(metadata.read_text(encoding="utf8"))
+                if run["config"] != cfg:
+                    parser.error("Geometry and config differ. Check the fold and --budget.")
     if a.cmd in ("train", "fit"):
         from .training import set_seed, load_dino, train, pseudo_cache, atomic_save
         from .model import NucTaper
@@ -76,6 +124,9 @@ def main():
             return
         if not torch.cuda.is_bf16_supported():
             parser.error("Student training requires CUDA BF16")
+        teacher_ids, pool, paired = training_plan(
+            cfg, lab, unlab, a.budget, a.protocol, a.core
+        )
         a.out.mkdir(parents=True, exist_ok=True)
         meta = a.out / "run.json"
         record = dict(
@@ -84,8 +135,27 @@ def main():
             root=str(a.data.resolve()),
             encoder_sha256=hashlib.sha256(a.dino.read_bytes()).hexdigest(),
         )
+        record.update(
+            protocol=a.protocol,
+            budget=a.budget,
+            core=bool(pool),
+            teacher_tiles=len(teacher_ids) if pool else 0,
+            student_precision="bf16",
+            student_steps_per_epoch=((max(map(len, paired)) if paired else len(lab)) + 1) // 2,
+        )
+        if a.cores_from is not None:
+            if paired is None or a.budget != 100 or not pool:
+                parser.error("--cores-from requires paired 100% training with cores enabled")
+            cache, digest = shared_cores(a.cores_from, record, teacher_ids, pool)
+            record.update(source_core_sha256=digest)
         if meta.exists():
-            if json.loads(meta.read_text(encoding="utf8")) != record:
+            previous = json.loads(meta.read_text(encoding="utf8"))
+            if "protocol" not in previous and unlab and paired is None and a.budget is None:
+                # Only original mixed runs have the same precision and sampler.
+                legacy = {k: record[k] for k in ("config", "epochs", "root", "encoder_sha256")}
+                if legacy == previous:
+                    previous = record
+            if previous != record:
                 raise ValueError(
                     "Use a new run directory when changing the training configuration"
                 )
@@ -98,11 +168,15 @@ def main():
             set_seed(seed)
             return load_dino(NucTaper().cuda(), a.dino)
 
-        teacher = train(
-            new_model(), data, lab, a.out, "shared_labeled", seed, a.epochs, "cuda"
-        )
-        cache = pseudo_cache(teacher, data, unlab, a.out, 4)
-        del teacher
+        pseudo = None
+        if a.cores_from is not None:
+            pseudo = pool, cache
+        elif pool:
+            teacher = train(
+                new_model(), data, teacher_ids, a.out, "shared_labeled", seed, a.epochs, "cuda"
+            )
+            pseudo = pool, pseudo_cache(teacher, data, pool, a.out, 4)
+            del teacher
         train(
             new_model(),
             data,
@@ -112,7 +186,9 @@ def main():
             seed,
             a.epochs,
             "cuda",
-            pseudo=(unlab, cache),
+            pseudo=pseudo,
+            paired=paired,
+            student=True,
         )
         return
     pred = Predictor(a.geometry, a.heads, a.device, a.graphs)
@@ -121,6 +197,11 @@ def main():
         if a.batch < 1:
             parser.error("batch must be positive")
         scores = evaluate(pred, data, test, a.mode, a.batch)
+        scores.update(
+            budget=a.budget if a.budget is not None else run.get("budget"),
+            protocol=run.get("protocol"),
+            core=run.get("core"),
+        )
         result = json.dumps(dict(test_fold=cfg["test_fold"], **scores), indent=2)
         a.out.write_text(result + "\n", encoding="utf8")
         print(result)
