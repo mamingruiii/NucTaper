@@ -17,25 +17,27 @@ def training_plan(cfg, lab, unlab, budget, protocol, core):
         if core != "auto":
             raise ValueError("--core on/off is only available with --protocol paired")
         return lab, unlab, None
-    if budget not in (50, 100):
-        raise ValueError("Paired training requires --budget 50 or 100")
-    a = labeled_subset(cfg, 50)
-    b = sorted(set(fold_ids(cfg["train_fold"])) - set(a))
-    return a, b if core != "off" else [], (a, b)
+    a = labeled_subset(cfg, BUDGETS[0])
+    order = np.random.default_rng(cfg["seed"]).permutation(fold_ids(cfg["train_fold"]))
+    if set(order[:len(lab)]) != set(lab) or not set(a).issubset(lab):
+        raise ValueError("Expected nested label sets from the configured seed")
+    b = sorted(set(order.tolist()) - set(a))
+    rank = np.argsort(order)[np.array(b) - order.min()]
+    return a, b if core != "off" else [], (a, b, rank)
 
 
 def shared_cores(folder, record, anchors, pool):
-    """Read the exact B masks generated in the corresponding paired 50% run."""
+    """Validate the shared foreground cache against the teacher split."""
     src = json.loads((folder / "run.json").read_text(encoding="utf8"))
     expected = dict(record["config"], labeled_ids=anchors)
     if (
         src.get("config") != expected
         or src.get("protocol") != "paired"
-        or src.get("budget") != 50
+        or src.get("sampler") != record["sampler"]
         or not src.get("core")
         or any(src.get(k) != record[k] for k in ("epochs", "encoder_sha256", "root"))
     ):
-        raise ValueError("Core source must be the matching paired 50% run")
+        raise ValueError("Core source must be a matching teacher split")
     path = folder / "pseudo_core.npy"
     cache = np.load(path, mmap_mode="r", allow_pickle=False)
     if cache.shape != (len(pool), 256, 256) or cache.dtype != np.uint8:
@@ -85,7 +87,7 @@ def main():
             p.add_argument("--protocol", choices=["paper", "paired"], default="paper")
             p.add_argument("--core", choices=["auto", "on", "off"], default="auto")
             p.add_argument("--cores-from", type=Path,
-                           help="Reuse the paired 50%% run's foreground targets at 100%%")
+                           help="Reuse foreground targets from the same teacher split")
         if action == "evaluate":
             p.add_argument("--batch", type=int, default=8)
         p.add_argument("--out", type=Path, required=True)
@@ -141,11 +143,13 @@ def main():
             core=bool(pool),
             teacher_tiles=len(teacher_ids) if pool else 0,
             student_precision="bf16",
-            student_steps_per_epoch=((max(map(len, paired)) if paired else len(lab)) + 1) // 2,
+            student_steps_per_epoch=(len(paired[1]) + 2) // 3 if paired else (len(lab) + 1) // 2,
         )
+        if paired is not None:
+            record["sampler"] = "anchor_pool"
         if a.cores_from is not None:
-            if paired is None or a.budget != 100 or not pool:
-                parser.error("--cores-from requires paired 100% training with cores enabled")
+            if paired is None or not pool:
+                parser.error("--cores-from requires paired training with cores enabled")
             cache, digest = shared_cores(a.cores_from, record, teacher_ids, pool)
             record.update(source_core_sha256=digest)
         if meta.exists():

@@ -269,23 +269,22 @@ def training_batches(ids, pool, rng, batch_size, paired=None):
             yield lab + [pool[i] for i in extra], len(lab), extra
         return
 
-    anchors, complement = paired
-    if abs(len(anchors) - len(complement)) > 1 or set(anchors) & set(complement):
-        raise ValueError("Paired training needs disjoint, balanced halves")
-    full = set(ids) == set(anchors + complement)
-    if not full and set(ids) != set(anchors):
-        raise ValueError("Expected supervision for A or A+B")
+    anchors, complement, rank = paired
+    width = batch_size - 1
+    if width < 1 or len(complement) < width or not anchors:
+        raise ValueError("Insufficient tiles for a paired batch")
     if pool and pool != complement:
-        raise ValueError("Core cache order must match B")
-    a = rng.permutation(anchors).tolist()
-    b = rng.permutation(len(complement))
-    for start in range(0, max(len(a), len(b)), half):
-        lab = a[start : start + half]
-        extra = b[start : start + half]
-        batch = lab + [complement[i] for i in extra]
-        if not lab:
-            raise ValueError("Batch has no labeled anchor")
-        yield batch, len(batch) if full else len(lab), extra
+        raise ValueError("Core cache order must match the sampling pool")
+    steps = (len(complement) + width - 1) // width
+    repeats = (steps + len(anchors) - 1) // len(anchors)
+    stream = np.concatenate([rng.permutation(anchors) for _ in range(repeats)])
+    perm = rng.permutation(len(complement))
+    groups = np.resize(perm, steps * width).reshape(steps, width)
+    for anchor, group in zip(stream, groups):
+        # Keep the supervised prefix aligned with the seeded label order.
+        extra = group[np.argsort(rank[group])]
+        batch = [int(anchor)] + [complement[i] for i in extra]
+        yield batch, 1 + int((rank[extra] < len(ids)).sum()), extra
 
 
 def train(

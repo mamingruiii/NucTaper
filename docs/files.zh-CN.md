@@ -45,5 +45,5 @@
 | [scripts/pack_heads.py](../scripts/pack_heads.py) | 将同折的 fit.pth 与 regular.pth 合成新版 heads.pth。新训练无需转换。 |
 | [tests/test_core.py](../tests/test_core.py) | 检查划分、标签、分水岭、网络输出、SCR 和统计汇总等行为。 |
 | [results/accuracy.csv](../results/accuracy.csv) | 保存论文 5% 标注下三折及平均成绩，包含开关 SCR 两种模式。fold 表示训练折。 |
-| [scripts/paired_budget.py](../scripts/paired_budget.py) | 在相同输入和更新次数下运行 50% 与 100% 的训练、拟合、评估和三折汇总。 |
+| [scripts/paired_budget.py](../scripts/paired_budget.py) | 在相同输入和更新次数下运行各档标注预算的训练、拟合、评估和三折汇总。 |
 | [tests/test_budget.py](../tests/test_budget.py) | 核查嵌套标注划分、全监督入口、配对批次、前景缓存以及跨折汇总。 |

@@ -30,21 +30,24 @@ class BudgetTests(unittest.TestCase):
                 self.assertFalse(set(lab + unlab) & set(test))
                 prev = set(lab)
             streams = []
-            for pct in [50, 100]:
+            for pct in BUDGETS:
                 cfg, lab, unlab, _ = split(path, pct)
                 for core in ["on", "off"]:
                     a, pool, pair = cli.training_plan(cfg, lab, unlab, pct, "paired", core)
                     rng = np.random.default_rng(42)
+                    truth = set(lab)
                     stream = []
                     labels = []
                     for batch, n, ix in training_batches(lab, pool, rng, 4, pair):
+                        self.assertEqual(set(batch[:n]), truth.intersection(batch))
+                        self.assertEqual(len(set(batch)), 4)
                         stream.extend(batch)
                         labels.extend(batch[:n])
                         if pool:
                             self.assertEqual([pool[i] for i in ix], batch[-len(ix):])
-                    self.assertEqual(sorted(labels), lab)
-                    self.assertEqual(sorted(stream), sorted(lab + unlab))
-                    self.assertEqual(len(a), round(size / 2))
+                    self.assertEqual(set(labels), set(lab))
+                    self.assertEqual(set(stream), set(lab + unlab))
+                    self.assertEqual(len(a), round(size * BUDGETS[0] / 100))
                     streams.append(stream)
             self.assertTrue(all(s == streams[0] for s in streams))
 
@@ -52,10 +55,10 @@ class BudgetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             info = dict(epochs=100, encoder_sha256="abc", root="data", protocol="paired",
-                        budget=50, core=True, config=dict(train_fold=1, labeled_ids=[3, 4]))
+                        budget=BUDGETS[0], sampler="anchor_pool", core=True, config=dict(train_fold=1, labeled_ids=[3, 4]))
             (folder / "run.json").write_text(json.dumps(info), encoding="utf8")
             np.save(folder / "pseudo_core.npy", np.ones((2, 256, 256), dtype=np.uint8))
-            record = dict(info, budget=100, config=dict(train_fold=1, labeled_ids=[1, 2, 3, 4]))
+            record = dict(info, budget=BUDGETS[-1], config=dict(train_fold=1, labeled_ids=[1, 2, 3, 4]))
             core, digest = cli.shared_cores(folder, record, [3, 4], [1, 2])
             self.assertEqual(len(digest), 64)
             self.assertEqual(int(core.sum()), 2 * 256 * 256)
@@ -70,7 +73,7 @@ class BudgetTests(unittest.TestCase):
             run = Path(tmp) / "run"
             argv = [
                 "nuctaper", "train", "--config", str(ROOT / "configs/fold1.json"),
-                "--data", tmp, "--out", str(run), "--budget", "100", "--dino", str(ck),
+                "--data", tmp, "--out", str(run), "--budget", str(BUDGETS[-1]), "--dino", str(ck),
             ]
             with (
                 patch.object(sys, "argv", argv),
@@ -112,13 +115,13 @@ class BudgetTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             model = Tiny()
-            pool = [2, 3]
+            pool = [1, 2, 3]
             train(
                 model, Data(), [0, 1, 2, 3], Path(tmp), "test", 42, 2, "cpu",
-                pseudo=(pool, np.ones((2, 8, 8), dtype=np.uint8)),
-                paired=([0, 1], pool), student=True,
+                pseudo=(pool, np.ones((3, 8, 8), dtype=np.uint8)),
+                paired=([0], pool, np.arange(1, 4)), student=True,
             )
-            self.assertTrue(torch.all(model.bias.grad[2:] < model.bias.grad[:2]))
+            self.assertTrue(torch.all(model.bias.grad[1:] < model.bias.grad[0]))
 
     def test_reject_mixed_experiments(self):
         for key in ["budget", "protocol", "core"]:

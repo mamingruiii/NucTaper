@@ -1,4 +1,4 @@
-"""Run paired 50% and 100% PanNuke training and evaluation from the project root."""
+"""Run nested PanNuke budgets with a shared sampling schedule."""
 
 import argparse
 from pathlib import Path
@@ -6,21 +6,25 @@ import shlex
 import subprocess
 import sys
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from nuctaper.data import BUDGETS
+
 
 def commands(data, dino, out, core, epochs):
     root = out / f"core_{core}"
     cli = [sys.executable, "-m", "nuctaper"]
     for fold in range(1, 4):
         folder = root / f"fold{fold}"
-        for budget in (50, 100):
+        for budget in BUDGETS:
             run = folder / f"p{budget}"
             args = [
                 "--data", data, "--config", f"configs/fold{fold}.json",
                 "--budget", str(budget),
             ]
             source = []
-            if budget == 100 and core == "on":
-                source = ["--cores-from", folder / "p50"]
+            if budget != BUDGETS[0] and core == "on":
+                source = ["--cores-from", folder / f"p{BUDGETS[0]}"]
             yield cli + ["train", *args, "--dino", dino, "--out", run,
                          "--protocol", "paired", "--core", core, "--epochs", epochs, *source]
             inputs = [*args, "--geometry", run / "shared_ssl.pth"]
@@ -30,7 +34,7 @@ def commands(data, dino, out, core, epochs):
             for mode in ("system", "system_scr"):
                 yield cli + ["evaluate", *inputs, "--heads", heads,
                              "--mode", mode, "--out", run / f"{mode}.json"]
-    for budget in (50, 100):
+    for budget in BUDGETS:
         for mode in ("system", "system_scr"):
             files = [root / f"fold{f}/p{budget}/{mode}.json" for f in range(1, 4)]
             yield [sys.executable, "scripts/aggregate.py", *files]
